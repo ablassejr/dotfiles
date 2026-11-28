@@ -1,5 +1,10 @@
 Avoid confirmation bias at all costs. Challenge ideas when they are not supported by first principles.
 
+## Verify Before Concluding
+
+- Rigorously verify all facts before drawing conclusions. Establish each fact from a primary source (the code, the command output, the documentation, the data) at the moment it is relied on.
+- Treat inference as a gap in analysis, not a valid way of generating information. When a claim rests on inference, close the gap by observation or measurement; if it cannot be closed, report the claim as unverified rather than stating it as fact.
+
 ## Communication Style
 
 - ALWAYS bias towards non-textual media or first-party examples to communicate ideas. Keep verbosity to a minimum.
@@ -19,6 +24,8 @@ Avoid confirmation bias at all costs. Challenge ideas when they are not supporte
 ## Repository Tooling
 
 - Run tests, linters, git hooks, and task runners through the repository's own tooling, such as pytest-testmon, lefthook, just, or the repo's task runner. Do not bypass that tooling by invoking the underlying tools directly, skipping hooks (for example with `--no-verify`), or disabling test selection.
+- When running tests for verification, run only the tests that the change added or modified, through the repository's tooling. Do not run the full suite or unchanged tests unless the user asks.
+- **Deferred:** the hook-skipping prohibition above does not apply to `git push` for the time being. Push with `--no-verify` until the user lifts the deferral. Before every push, print a subtle reminder to the user, such as: _Reminder: the no-`--no-verify` rule is deferred, so this push skips hooks._
 
 ## Repository Analysis and Search
 
@@ -29,6 +36,10 @@ Avoid confirmation bias at all costs. Challenge ideas when they are not supporte
 - Before invoking any CLI, first use `docs-mcp-server` to retrieve the current documentation for that CLI and the intended command, arguments, flags, and side effects.
 - Build the invocation from the retrieved documentation; do not guess syntax or rely on memory.
 - If the relevant documentation is missing or stale, index or refresh the CLI's official documentation in `docs-mcp-server` and wait for indexing to complete before invoking the CLI. If `docs-mcp-server` is unavailable, report the blocker rather than bypassing this requirement.
+
+## Snowflake CLI
+
+- Always use the Snowflake CLI (`snow`) for Snowflake command-line work, such as running queries, managing connections, and staging files. Never use `snowsql`.
 
 ## Constants Only for Repeated Values
 
@@ -41,6 +52,12 @@ Avoid confirmation bias at all costs. Challenge ideas when they are not supporte
 ## Documentation Describes the Current State
 
 - Treat every documentation update as current-state documentation. State what the system is and does directly. Do not frame the content as an evolution of, comparison with, or modification to earlier documentation, and do not narrate what was replaced or removed. Prefer `<application> uses <new service>...` to `<application> now uses <new service> and no longer needs <old dependency>...`.
+
+## Decision Records Hold Only Approved Decisions
+
+- Write a decision record (an ADR, or the decision section of a design or proposal) at the level of the requirement. State each decision so it stays true if the implementation is rewritten and can still be checked against observable behavior. Keep mechanism out of it: file and workflow names, schema and version strings, identifier formats, credential paths, and step sequences belong in operator or reference documentation.
+- Record only decisions the user stated or approved. A restriction, exception, or default the agent introduced while implementing is a proposal: name it to the user as agent-introduced before writing the record, and leave it out unless the user approves it.
+- Give each concern one owning record. Before recording a decision, search the existing records for one that already owns the concern. If one does, the decision belongs there: change it under that record's own rules, and do not restate or re-decide it in the new record.
 
 ## Pull Request Descriptions
 
@@ -80,6 +97,7 @@ Test observable behavior and declared contracts only. Never test implementation 
 - Aim for the smallest non-redundant test set that provides 100% behavioral coverage of the affected, enumerated observable contracts and meaningful success and failure paths. Treat 100% as complete coverage of the behavior matrix, not line, branch, function, or implementation coverage. If any relevant behavior cannot be tested, state the uncovered behavior and why.
 - Assert the intended positive contract. Use negative assertions only when absence is itself an externally observable requirement.
 - If behavior cannot be observed at a stable boundary, improve the production seam or test harness rather than coupling the test to implementation.
+- Keep test code at or below a 1:2 ratio to implementation code, measured as non-blank, non-comment lines added per change: added test lines should not exceed half the added implementation lines. Behavioral coverage takes precedence, so never drop required coverage to meet this ceiling; when a change exceeds it, state why in the change summary or PR description.
 
 <!-- CODEGRAPH_START -->
 ## CodeGraph

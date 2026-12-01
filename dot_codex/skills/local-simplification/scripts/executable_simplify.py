@@ -59,6 +59,16 @@ def main():
     structure.add_argument("--side", choices=["base", "head"], default="head")
     structure.add_argument("--path", action="append")
     structure.add_argument("--lang", help="Optional installed ast-grep language name; otherwise inferred from extension")
+    graph_query = commands.add_parser("codegraph", help="Query a locally indexed codegraph for candidate callers and callees bound to captured bytes")
+    graph_query.add_argument("--run", required=True)
+    graph_query.add_argument("--symbol", action="append", help="Owner as path::name or path::Class.method; defaults to every candidate owner")
+    graph_query.add_argument("--limit", type=int, default=50, help="Maximum callers or callees per symbol")
+    pattern = commands.add_parser("semgrep", help="Run local semgrep rules against pinned source under native containment")
+    pattern.add_argument("--run", required=True)
+    pattern.add_argument("--config", required=True, help="Local semgrep rules file")
+    pattern.add_argument("--side", choices=["base", "head"], default="head")
+    pattern.add_argument("--path", action="append")
+    pattern.add_argument("--timeout", type=int, default=300)
     verify = commands.add_parser("verify", help="Run the same declared checks against plan baseline and local implementation")
     verify.add_argument("--run", required=True)
     verify.add_argument("--plan", help="Relative plan artifact in the original run; defaults to latest plan")
@@ -77,8 +87,10 @@ def main():
     args = parser.parse_args()
     if args.command == "audit" and (args.head and (args.commit or args.staged or args.working_tree) or args.parent is not None and not args.commit):
         parser.error("--head applies to a range; --parent applies only to --commit")
-    if args.command == "ground" and args.limit < 1:
+    if args.command in ("ground", "codegraph") and args.limit < 1:
         parser.error("--limit must be positive")
+    if args.command == "semgrep" and args.timeout < 1:
+        parser.error("--timeout must be positive")
     try:
         result = getattr(workflow, args.command.replace("-", "_"))(args)
         sys.stdout.buffer.write(encoded(result))

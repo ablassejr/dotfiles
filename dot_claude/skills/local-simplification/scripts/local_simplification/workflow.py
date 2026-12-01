@@ -14,7 +14,7 @@ from .analysis import (DIMENSIONS, OBLIGATIONS, assessment_template, category, d
                        inventory, measure, policy_from, scope_paths)
 from .runner import execute, probe, run_checks
 from .reports import render
-from .storage import (Invalid, capture, content, digest, encoded, fingerprint, git,
+from .storage import (Invalid, capture, checkout_bytes, content, contents, digest, encoded, fingerprint, git,
                       git_path, inside, open_run, read_json, relative, resolve,
                       safe_path, seal, write)
 
@@ -74,7 +74,7 @@ def state(run):
             path = relative(record["path"])
             if record["snapshot_digest"] != snapshot["digest"] or record["source_sha256"] != snapshot["files"][path]["sha256"]:
                 raise Invalid("Source evidence belongs to different source bytes")
-            lines = content(run, snapshot, path).decode("utf-8").splitlines()
+            lines = content(snapshot, path).decode("utf-8").splitlines()
             if not 1 <= record["start"] <= record["end"] <= len(lines) or record["text"] != "\n".join(lines[record["start"] - 1:record["end"]]):
                 raise Invalid("Source evidence does not match its pinned coordinates")
     return result
@@ -114,22 +114,27 @@ def audit(args):
     elif args.working_tree or args.staged:
         base, head = head_now, head_now
     else:
-        head = resolve(repo, args.head or "HEAD")
+        head = resolve(repo, args.head) if args.head else head_now
         base = resolve(repo, args.base) if args.base else head
-    if not args.scope and not args.symbol and not (args.base or args.commit or args.staged or args.working_tree):
+    compared = args.base or args.commit or args.staged or args.working_tree
+    if not args.scope and not args.symbol and not compared:
         raise Invalid("Choose a bounded --scope, --symbol, or local change")
-    snapshots = {"base": capture(repo, base, output),
-                 "head": capture(repo, head, output, args.working_tree, args.staged)}
-    inventories = {side: inventory(output, snap, policy) for side, snap in snapshots.items()}
+    working = args.working_tree or not (args.commit or args.staged or args.head)
+    current = capture(repo, head, output, working, args.staged)
+    snapshots = {"base": capture(repo, base, output) if compared else current, "head": current}
     requested = args.scope
     if args.symbol and not requested:
-        matches = [x for value in inventories["head"].values() for x in value["symbols"] if args.symbol in (x["name"], x["short_name"], x["id"])]
+        declared = inventory(snapshots["head"], policy, ())
+        matches = [x for value in declared.values() for x in value["symbols"] if args.symbol in (x["name"], x["short_name"], x["id"])]
         if len({x["id"] for x in matches}) > 1:
             raise Invalid("Symbol is ambiguous; choose a qualified path::symbol or an explicit scope")
         requested = sorted({x["path"] for x in matches})
         if not requested:
             raise Invalid("Symbol cannot be resolved by an available adapter; select a module")
     scopes, selected = scope_paths(snapshots["base"], snapshots["head"], requested)
+    inventories = {"head": inventory(snapshots["head"], policy, selected)}
+    inventories["base"] = inventories["head"] if snapshots["base"]["digest"] == snapshots["head"]["digest"] \
+        else inventory(snapshots["base"], policy, selected)
     candidates, graph = discover(inventories, selected, args.symbol)
     mass = measure(snapshots["base"], snapshots["head"], inventories, selected, policy)
     identity = {"repository": str(repo), "snapshots": {k: v["digest"] for k, v in snapshots.items()},
@@ -139,7 +144,7 @@ def audit(args):
                 "repository": str(repo), "source_fingerprint": initial["sha256"],
                 "snapshots": snapshots, "scope": {"requested": scopes, "paths": selected,
                 "responsibility": args.responsibility or "User-selected local responsibility",
-                "discovery_extent": "Whole captured tree inventoried; semantic candidates must intersect selected paths"},
+                "discovery_extent": "Selected paths measured; Python declarations across the captured tree compared for duplicates; candidates must intersect selected paths"},
                 "policy": policy, "tool_versions": {"python": sys.version.split()[0], "git": git(repo, "--version").decode().strip()},
                 "limitations": ["The helper invokes no model; semantic review is supplied by a hosted or local analyst",
                                 "Python syntax references are not a complete consumer graph",
@@ -149,7 +154,11 @@ def audit(args):
         raise Invalid("STALE: repository changed during snapshot capture")
     write(output, "manifest.json", manifest)
     write(output, "integrity-before.json", initial)
-    write(output, "inventory.json", inventories)
+    # Token units, line sets, signatures, and syntax dumps feed measure() and discover() in memory;
+    # persisting them grows with every token in the captured tree.
+    write(output, "inventory.json", {side: {path: {**{k: v for k, v in entry.items() if k not in ("units", "lines", "signatures", "structure", "symbols")},
+                                                   "symbols": [{k: v for k, v in x.items() if k != "ast"} for x in entry["symbols"]]}
+                                            for path, entry in value.items()} for side, value in inventories.items()})
     write(output, "candidates.json", {"schema_version": 1, "run_id": run_id, "candidates": candidates})
     write(output, "responsibility-current.json", graph)
     write(output, "code-mass.json", mass)
@@ -170,7 +179,7 @@ def evidence(args):
     snapshot = manifest["snapshots"][args.side]
     if path not in snapshot["files"]:
         raise Invalid("Evidence path is absent from the pinned snapshot")
-    text = content(run, snapshot, path).decode("utf-8").splitlines()
+    text = content(snapshot, path).decode("utf-8").splitlines()
     end = args.end or args.start
     if not 1 <= args.start <= end <= len(text):
         raise Invalid("Evidence coordinates are out of range")
@@ -352,7 +361,7 @@ def import_graph(args):
         path = relative(node["path"])
         if path not in snapshot["files"] or node["source_sha256"] != snapshot["files"][path]["sha256"]:
             raise Invalid("Imported graph source identity mismatch")
-        lines = content(run, snapshot, path).decode("utf-8").splitlines()
+        lines = content(snapshot, path).decode("utf-8").splitlines()
         if not 1 <= node["start"] <= node["end"] <= len(lines):
             raise Invalid("Imported graph coordinates are out of range")
     if any(e["from"] not in ids or e["to"] not in ids for e in value["edges"]):
@@ -376,7 +385,7 @@ def structure(args):
         if capability["status"] != "PASS" or snapshot["files"][path]["mode"] not in ("100644", "100755"):
             records.append({**record, "status": "UNAVAILABLE", "reason": "Local tool, containment, or regular source bytes are unavailable"})
             continue
-        data = content(run, snapshot, path)
+        data = content(snapshot, path)
         with tempfile.TemporaryDirectory(prefix="simplify-structure-", dir=Path(tempfile.gettempdir()).resolve()) as name:
             work = Path(name)
             source = work / ("input" + Path(path).suffix)
@@ -425,6 +434,154 @@ def structure(args):
             "nodes": len(nodes), "paths": paths}
 
 
+def codegraph(args):
+    run, manifest = open_run(args.run)
+    current = state(run)
+    snapshot = manifest["snapshots"]["head"]
+    repo = Path(manifest["repository"])
+    owners = args.symbol or sorted({o for c in all_candidates(run, current) for o in c["owners"] if "::" in o})
+    if not owners or any("::" not in owner for owner in owners):
+        raise Invalid("Query candidate owners or --symbol values written as path::name")
+    executable = shutil.which("codegraph")
+    capability = probe() if executable else {"status": "UNAVAILABLE", "reason": "codegraph is not installed locally"}
+
+    def bound(path, line, name):
+        # codegraph answers from its own index, so a node counts only when its file still holds
+        # the captured bytes and names the symbol on the reported line.
+        item = snapshot["files"].get(path)
+        if item is None or item["sha256"] is None:
+            return False
+        data = checkout_bytes(repo, path, item["mode"])
+        if data is None or digest(data) != item["sha256"]:
+            return False
+        lines = data.decode("utf-8", "replace").splitlines()
+        return 1 <= line <= len(lines) and (name is None or name in lines[line - 1])
+
+    index = repo / ".codegraph"
+    if capability["status"] == "PASS" and not (index / "codegraph.db").is_file():
+        capability = {"status": "UNAVAILABLE", "reason": "The repository has no codegraph index; run codegraph init in it first"}
+    records, nodes, edges = [], {}, []
+    with tempfile.TemporaryDirectory(prefix="simplify-codegraph-", dir=Path(tempfile.gettempdir()).resolve()) as scratch:
+        work = Path(scratch)
+        if capability["status"] == "PASS":
+            # SQLite needs to write beside a WAL database, which the sandbox forbids in the repository, so queries read a copy.
+            (work / "project" / ".codegraph").mkdir(parents=True)
+            for item in index.glob("codegraph.db*"):
+                shutil.copyfile(item, work / "project" / ".codegraph" / item.name)
+        for owner in owners:
+            path, symbol = owner.split("::", 1)
+            path, name = relative(path), symbol.rsplit(".", 1)[-1]
+            record = {"owner": owner}
+            if capability["status"] != "PASS":
+                records.append({**record, "status": "UNAVAILABLE", "reason": capability.get("reason", "Isolation unavailable")})
+                continue
+            for direction in ("callers", "callees"):
+                answer_file = work / "answer.json"
+                receipt, raw = execute([executable, direction, "--json", "--limit", str(args.limit), "--path", str(work / "project"),
+                                        "--file", path, symbol], work, work, 120, {"DO_NOT_TRACK": "1"}, answer_file)
+                result = {"status": receipt["status"], "exit_code": receipt["exit_code"], "log": raw.decode("utf-8", "replace")[-4000:]}
+                record[direction] = result
+                if receipt["status"] != "PASS":
+                    continue
+                try:
+                    answer = json.loads(answer_file.read_bytes())
+                except ValueError:
+                    result["status"] = "NOT_FOUND"
+                    continue
+                matches = [x for x in answer["definitions"] if x["definition"]["filePath"] == path]
+                if len(matches) != 1:
+                    result["status"] = "NOT_FOUND" if not matches else "AMBIGUOUS"
+                    continue
+                definition = matches[0]["definition"]
+                if not bound(path, definition["startLine"], name):
+                    result["status"] = "UNBOUND"
+                    continue
+                nodes[definition["id"]] = {"id": definition["id"], "name": symbol, "kind": definition["kind"], "path": path,
+                                           "line": definition["startLine"], "source_sha256": snapshot["files"][path]["sha256"]}
+                result.update(total=matches[0]["total"], truncated=matches[0]["truncated"], bound=0, unbound=0)
+                for item in matches[0][direction]:
+                    site_path, site_name = (item["filePath"], name) if direction == "callers" else (path, item["name"])
+                    if not (bound(item["filePath"], item["startLine"], None if item["kind"] == "file" else item["name"])
+                            and all(bound(site_path, line, site_name) for line in item["lines"])):
+                        result["unbound"] += 1
+                        continue
+                    result["bound"] += 1
+                    nodes[item["id"]] = {"id": item["id"], "name": item["name"], "kind": item["kind"], "path": item["filePath"],
+                                         "line": item["startLine"], "source_sha256": snapshot["files"][item["filePath"]]["sha256"]}
+                    ends = (item["id"], definition["id"]) if direction == "callers" else (definition["id"], item["id"])
+                    edges.append({"from": ends[0], "to": ends[1], "kinds": sorted(x.upper() for x in item["relationships"]),
+                                  "sites": [{"path": site_path, "line": line} for line in item["lines"]]})
+            records.append(record)
+    if fingerprint(repo, run)["sha256"] != manifest["source_fingerprint"]:
+        raise Invalid("STALE: source changed during code graph queries")
+    complete = bool(records) and all(r.get(d, {}).get("status") == "PASS" and not r[d]["truncated"] and not r[d]["unbound"]
+                                     for r in records for d in ("callers", "callees"))
+    result = store_evidence(run, current, {"kind": "executed_code_graph", "side": "head",
+        "snapshot_digest": snapshot["digest"], "provider": "codegraph", "isolation": capability,
+        "tool_sha256": digest(Path(executable).resolve().read_bytes()) if executable else None,
+        "records": records, "nodes": sorted(nodes.values(), key=lambda x: x["id"]), "edges": edges,
+        "coverage": "Callers and callees from codegraph's index, kept only where the captured bytes confirm them; dynamic dispatch, reflection, and string lookups are not proven absent"})
+    return {**result, "status": "RECORDED", "coverage_status": "AVAILABLE" if complete else "INCOMPLETE",
+            "nodes": len(nodes), "edges": len(edges), "owners": owners}
+
+
+def semgrep(args):
+    run, manifest = open_run(args.run)
+    current = state(run)
+    snapshot = manifest["snapshots"][args.side]
+    rules_file = Path(args.config)
+    if not rules_file.is_file():
+        raise Invalid("Semgrep rules must be a local file; registry and URL configurations are not fetched")
+    rules = rules_file.read_bytes()
+    paths = [relative(path) for path in (args.path or manifest["scope"]["paths"])]
+    if any(path not in snapshot["files"] for path in paths):
+        raise Invalid("Pattern scan path is absent from the pinned snapshot")
+    regular = [path for path in paths if snapshot["files"][path]["mode"] in ("100644", "100755")]
+    executable = shutil.which("semgrep")
+    capability = probe() if executable else {"status": "UNAVAILABLE", "reason": "semgrep is not installed locally"}
+    receipt, matches, errors = {"status": "UNAVAILABLE", "reason": capability.get("reason", "Isolation unavailable")}, [], []
+    if capability["status"] == "PASS":
+        data = contents(snapshot, regular)
+        with tempfile.TemporaryDirectory(prefix="simplify-semgrep-", dir=Path(tempfile.gettempdir()).resolve()) as name:
+            work = Path(name)
+            source = work / "source"
+            for path in regular:
+                (source / path).parent.mkdir(parents=True, exist_ok=True)
+                (source / path).write_bytes(data[path])
+            (work / "rules.yml").write_bytes(rules)
+            output = work / "results.json"
+            # Semgrep loads TLS trust anchors at startup; the sandbox blocks the keychain, so it reads the system bundle.
+            receipt, raw = execute([executable, "scan", "--config", str(work / "rules.yml"), "--json-output=" + str(output),
+                                    "--metrics=off", "--disable-version-check", "--no-git-ignore", str(source)],
+                                   work, work, args.timeout, {"SSL_CERT_FILE": "/etc/ssl/cert.pem"})
+            receipt["log_sha256"] = digest(raw)
+            if receipt["status"] != "PASS" or not output.is_file():
+                receipt["log"] = raw.decode("utf-8", "replace")[-4000:]
+            else:
+                answer = json.loads(output.read_bytes())
+                errors = [{"type": x.get("type"), "message": x.get("message")} for x in answer["errors"]]
+                for item in answer["results"]:
+                    path = relative(Path(item["path"]).relative_to(source).as_posix())
+                    start, end = item["start"]["offset"], item["end"]["offset"]
+                    if path not in data or not 0 <= start <= end <= len(data[path]):
+                        raise Invalid("Semgrep returned coordinates outside the scanned source")
+                    matches.append({"rule_id": item["check_id"], "message": item["extra"]["message"], "path": path,
+                                    "start": item["start"]["line"], "end": item["end"]["line"],
+                                    "source_sha256": snapshot["files"][path]["sha256"],
+                                    "excerpt_sha256": digest(data[path][start:end])})
+    if fingerprint(Path(manifest["repository"]), run)["sha256"] != manifest["source_fingerprint"]:
+        raise Invalid("STALE: source changed during the pattern scan")
+    result = store_evidence(run, current, {"kind": "executed_pattern_scan", "side": args.side,
+        "snapshot_digest": snapshot["digest"], "provider": "semgrep", "isolation": capability,
+        "tool_sha256": digest(Path(executable).resolve().read_bytes()) if executable else None,
+        "rules_sha256": digest(rules), "paths": paths, "skipped": sorted(set(paths) - set(regular)),
+        "receipt": receipt, "matches": matches, "errors": errors,
+        "coverage": "Local rule matches on the listed files only; a match is a lead for review, not proof of duplication or safe removal"})
+    complete = receipt["status"] == "PASS" and not errors and len(regular) == len(paths)
+    return {**result, "status": "RECORDED", "coverage_status": "AVAILABLE" if complete else "INCOMPLETE",
+            "matches": len(matches), "paths": paths}
+
+
 def verify(args):
     old, original = open_run(args.run, current=False)
     current = state(old)
@@ -440,23 +597,21 @@ def verify(args):
     output = make_output(repo, args.output)
     initial = fingerprint(repo, output)
     baseline = copy.deepcopy(original["snapshots"]["head"])
-    for item in baseline["files"].values():
-        if item["sha256"] is not None:
-            write(output, "blobs/" + item["sha256"], (old / "blobs" / item["sha256"]).read_bytes(), raw=True)
-    head = resolve(repo, args.head or "HEAD", optional=args.working_tree)
-    target = capture(repo, head, output, working=args.working_tree)
+    head = resolve(repo, args.head) if args.head else resolve(repo, "HEAD", optional=True)
+    target = capture(repo, head, output, working=not args.head)
     snapshots = {"base": baseline, "head": target}
     policy = original["policy"]
     scopes = (original["scope"]["requested"] or []) + planned["scope_paths"]
     _, selected = scope_paths(baseline, target, scopes)
-    inventories = {side: inventory(output, snap, policy) for side, snap in snapshots.items()}
+    active = [x for x in assessment["candidates"] if x["disposition"] != "REJECTED"]
+    owner_paths = {owner.split("::", 1)[0] for card in active for owner in [card["target_owner"], *card["remove"]] if "::" in owner}
+    inventories = {side: inventory(snap, policy, set(selected) | owner_paths) for side, snap in snapshots.items()}
     mass = measure(baseline, target, inventories, selected, policy)
     changed = [p for p in set(baseline["files"]) | set(target["files"]) if baseline["files"].get(p) != target["files"].get(p)]
     outside = [p for p in changed if p not in selected and category(p, policy) not in ("excluded", "documentation_or_asset")]
     gaps, failures = [], []
     if outside:
         gaps.append("Maintained changes outside planned scope: " + ", ".join(sorted(outside)))
-    active = [x for x in assessment["candidates"] if x["disposition"] != "REJECTED"]
     def owner_exists(owner, side):
         if "::" in owner:
             path, symbol = owner.split("::", 1)
@@ -582,7 +737,7 @@ def finalize(args):
             path = relative(item["path"])
             if path not in snap["files"] or snap["files"][path]["sha256"] != item["source_sha256"]:
                 raise Invalid("Target review evidence does not match the pinned source")
-            lines = content(run, snap, path).decode("utf-8").splitlines()
+            lines = content(snap, path).decode("utf-8").splitlines()
             if not 1 <= item["start"] <= item["end"] <= len(lines):
                 raise Invalid("Target review source coordinates are invalid")
     if fingerprint(Path(manifest["repository"]), run)["sha256"] != manifest["source_fingerprint"]:
@@ -654,5 +809,5 @@ def invalidate(path, status, reason):
 def doctor(args):
     return {"framework_version": VERSION, "python": sys.version.split()[0], "git": shutil.which("git"),
             "native_check_isolation": probe(), "maintained_sloc_adapters": ["Python", "JSON"],
-            "optional_tools": {name: shutil.which(name) for name in ("scc", "tokei", "tree-sitter", "ast-grep", "scip", "codeql")},
+            "optional_tools": {name: shutil.which(name) for name in ("scc", "tokei", "tree-sitter", "ast-grep", "codegraph", "semgrep", "scip", "codeql")},
             "model_execution": "none", "automatic_installation": False}

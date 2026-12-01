@@ -1,4 +1,4 @@
-"""Content-addressed local artifacts and read-only Git snapshots."""
+"""Local run artifacts and read-only snapshots of the live checkout and Git."""
 
 import hashlib
 import json
@@ -126,42 +126,42 @@ def resolve(repo, ref, optional=False):
     return oid
 
 
-def fingerprint(repo, output):
-    roots = [repo]
-    for option in ("--absolute-git-dir", "--git-common-dir"):
-        path = git_path(repo, option)
-        if not any(inside(path, root) for root in roots):
-            roots.append(path)
-    entries = {}
-    def visit(path, key):
-        if inside(path, output):
-            return
+def file_state(path):
+    try:
         info = path.lstat()
-        if stat.S_ISREG(info.st_mode):
-            h = hashlib.sha256()
-            with path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    h.update(block)
-            value = ["file", stat.S_IMODE(info.st_mode), h.hexdigest()]
-        elif stat.S_ISLNK(info.st_mode):
-            value = ["symlink", stat.S_IMODE(info.st_mode), os.readlink(path)]
-        elif stat.S_ISDIR(info.st_mode):
-            value = ["directory", stat.S_IMODE(info.st_mode)]
-        else:
-            value = ["special", info.st_mode]
-        entries[key] = value
-        if path.name == ".git" and value[0] in ("file", "symlink"):
-            for option in ("--absolute-git-dir", "--git-common-dir"):
-                target = git_path(path.parent, option)
-                if not any(inside(target, root) for root in roots):
-                    roots.append(target)
-        if value[0] == "directory":
-            for child in sorted(path.iterdir()):
-                visit(child, key + "/" + child.name)
-    for i, root in enumerate(roots):
-        visit(root, str(i))
-    return {"sha256": digest(encoded(entries)), "roots": list(map(str, roots)),
-            "method": "file-bytes-kind-mode-and-symlink-text", "entries": entries}
+    except FileNotFoundError:
+        return ["missing"]
+    if stat.S_ISREG(info.st_mode):
+        # Any write updates the change time, so size and times detect edits without reading the file;
+        # every source read still checks the bytes against their recorded SHA-256.
+        return ["file", stat.S_IMODE(info.st_mode), info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    if stat.S_ISLNK(info.st_mode):
+        return ["symlink", stat.S_IMODE(info.st_mode), os.readlink(path)]
+    if stat.S_ISDIR(info.st_mode):
+        return ["directory", stat.S_IMODE(info.st_mode)]
+    return ["special", info.st_mode]
+
+
+def fingerprint(repo, output):
+    # Ignored paths (dependency, build, and cache trees) are outside every capture mode. Revisions
+    # are resolved to content-addressed commits at capture, so other branches and worktrees moving
+    # cannot change what a run reads; this checkout's files, HEAD, index, and config can.
+    entries = {}
+    names = git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    for raw in sorted(set(names.split(b"\0")) - {b""}):
+        name = os.fsdecode(raw)
+        path = repo / name
+        if not inside(Path(os.path.abspath(path)), output):
+            entries["source/" + name] = file_state(path)
+    git_dir = git_path(repo, "--absolute-git-dir")
+    common_dir = git_path(repo, "--git-common-dir")
+    entries["git/head"] = git(repo, "symbolic-ref", "-q", "HEAD", ok=(0, 1)).decode() + \
+        git(repo, "rev-parse", "--verify", "-q", "HEAD", ok=(0, 1)).decode()
+    entries["git/index"] = file_state(git_dir / "index")
+    entries["git/config"] = file_state(common_dir / "config")
+    return {"sha256": digest(encoded(entries)), "roots": [str(repo), str(git_dir), str(common_dir)],
+            "method": "nonignored-source-kind-mode-size-times-and-symlink-text-plus-checkout-head-index-config",
+            "entries": entries}
 
 
 def tree(repo, revision=None, index=False):
@@ -194,8 +194,11 @@ def blob_batch(repo, oids):
     for oid in oids:
         end = raw.find(b"\n", offset)
         header = raw[offset:end].decode().split()
+        if header == [oid, "missing"]:
+            offset = end + 1
+            continue
         if len(header) != 3 or header[0] != oid or header[1] != "blob":
-            raise Invalid(f"Source blob unavailable: {oid}; no network fallback")
+            raise Invalid(f"Unexpected Git object for {oid}")
         size = int(header[2])
         content = raw[end + 1:end + 1 + size]
         if len(content) != size or raw[end + 1 + size:end + 2 + size] != b"\n":
@@ -204,12 +207,27 @@ def blob_batch(repo, oids):
     return result
 
 
+def checkout_bytes(repo, name, mode):
+    path = repo / name
+    for parent in path.parents:
+        if parent == repo:
+            break
+        if parent.is_symlink():
+            return None
+    if mode == "120000":
+        return os.fsencode(os.readlink(path)) if path.is_symlink() else None
+    if path.is_symlink() or not path.exists() or not stat.S_ISREG(path.lstat().st_mode):
+        return None
+    return path.read_bytes()
+
+
 def capture(repo, revision, output, working=False, staged=False):
     entries = tree(repo, revision, index=working or staged)
     if working:
         for name in git(repo, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
             if name:
                 entries.setdefault(relative(os.fsdecode(name)), {"mode": "100644"})
+    object_format = git(repo, "rev-parse", "--show-object-format").decode().strip()
     blobs = {} if working else blob_batch(repo, [x["oid"] for x in entries.values()
                                                 if x["mode"] != "160000"])
     files, gaps = {}, []
@@ -238,28 +256,43 @@ def capture(repo, revision, output, working=False, staged=False):
                 mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
             else:
                 raise Invalid(f"Unsupported working source: {name}")
+            # Git's blob id, so bytes that match a committed file stay readable after the checkout changes.
+            oid = hashlib.new(object_format, b"blob %d\0" % len(content) + content).hexdigest()
         else:
-            content = blobs[item["oid"]]
-        sha = digest(content)
-        files[name] = {"mode": mode, "sha256": sha, "size": len(content)}
-        destination = output / "blobs" / sha
-        if not destination.exists():
-            write(output, "blobs/" + sha, content, raw=True)
+            oid = item["oid"]
+            if oid not in blobs:
+                raise Invalid(f"Source blob unavailable: {oid}; no network fallback")
+            content = blobs[oid]
+        files[name] = {"mode": mode, "oid": oid, "sha256": digest(content), "size": len(content)}
         if content.startswith(b"version https://git-lfs.github.com/spec/v1\n"):
             gaps.append({"path": name, "reason": "Git LFS pointer captured; payload is not materialized"})
-    return {"commit": revision, "mode": "working-tree" if working else "staged" if staged else "commit",
+    return {"root": str(repo), "commit": revision,
+            "mode": "working-tree" if working else "staged" if staged else "commit",
             "digest": digest(encoded(files)), "files": files, "gaps": gaps}
 
 
-def content(run, snapshot, name):
-    item = snapshot["files"][name]
-    if item["sha256"] is None:
-        raise Invalid(f"Snapshot content unavailable: {name}")
-    path = safe_path(run / "blobs" / item["sha256"])
-    value = path.read_bytes()
-    if digest(value) != item["sha256"]:
-        raise Invalid(f"Snapshot content was altered: {name}")
-    return value
+def contents(snapshot, names):
+    repo, result, elsewhere = Path(snapshot["root"]), {}, {}
+    for name in names:
+        item = snapshot["files"][name]
+        if item["sha256"] is None:
+            raise Invalid(f"Snapshot content unavailable: {name}")
+        data = checkout_bytes(repo, name, item["mode"])
+        if data is not None and digest(data) == item["sha256"]:
+            result[name] = data
+        else:
+            elsewhere[name] = item
+    found = blob_batch(repo, [item["oid"] for item in elsewhere.values()])
+    for name, item in elsewhere.items():
+        data = found.get(item["oid"])
+        if data is None or digest(data) != item["sha256"]:
+            raise Invalid(f"Snapshot content is no longer in the checkout or Git: {name}")
+        result[name] = data
+    return result
+
+
+def content(snapshot, name):
+    return contents(snapshot, [name])[name]
 
 
 def seal(run, names):
@@ -282,10 +315,8 @@ def open_run(path, current=True):
     for snapshot in manifest["snapshots"].values():
         if digest(encoded(snapshot["files"])) != snapshot["digest"]:
             raise Invalid("Snapshot manifest digest mismatch")
-        for name, item in snapshot["files"].items():
+        for name in snapshot["files"]:
             relative(name)
-            if item["sha256"] is not None:
-                content(run, snapshot, name)
     if current and fingerprint(Path(manifest["repository"]), run)["sha256"] != manifest["source_fingerprint"]:
         raise Invalid("STALE: repository or Git storage changed since capture")
     return run, manifest

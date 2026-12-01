@@ -166,8 +166,8 @@ class CLIContract(unittest.TestCase):
         self.audit()
         snap = load(self.run / "manifest.json")["snapshots"]["head"]
         self.assertIn("tests/test_provider.py", snap["files"])
-        self.assertEqual((self.run / "blobs" / snap["files"]["provider.py"]["sha256"]).read_bytes(),
-                         (self.repo / "provider.py").read_bytes())
+        self.assertEqual(snap["files"]["provider.py"]["sha256"],
+                         hashlib.sha256((self.repo / "provider.py").read_bytes()).hexdigest())
 
     def test_comments_and_docstrings_do_not_produce_code_credit(self):
         base = self.g("rev-parse", "HEAD")
@@ -240,7 +240,7 @@ class CLIContract(unittest.TestCase):
         self.audit()
         self.assertEqual(load(self.run / "inventory.json")["head"]["generated/client.py"]["status"], "EXCLUDED")
 
-    def test_staged_and_working_tree_use_different_bytes(self):
+    def test_staged_working_tree_and_default_audits_read_their_own_bytes(self):
         self.put("provider.py", TARGET)
         self.g("add", "provider.py")
         self.put("provider.py", TARGET + "extra = 1\n")
@@ -248,6 +248,16 @@ class CLIContract(unittest.TestCase):
         other = self.root / "working"
         working = self.cli("audit", "--repo", self.repo, "--scope", ".", "--working-tree", "--output", other)
         self.assertEqual(working["code_mass"]["after"], staged["code_mass"]["after"] + 1)
+        default = self.cli("audit", "--repo", self.repo, "--scope", ".", "--output", self.root / "default")
+        self.assertEqual(default["code_mass"]["after"], working["code_mass"]["after"])
+
+    def test_scoped_audit_measures_only_its_scope_but_finds_duplicates_beyond_it(self):
+        self.put("other.py", BASE[BASE.index("def _old_select"):BASE.index("def resolve")])
+        self.commit("Copy the selection elsewhere")
+        result = self.cli("audit", "--repo", self.repo, "--scope", "other.py", "--output", self.run)
+        self.assertEqual(result["code_mass"]["after"], 6)
+        candidates = load(self.run / "candidates.json")["candidates"]
+        self.assertIn(["other.py", "provider.py"], [c["paths"] for c in candidates if c["classification"] == "PARALLEL_IMPLEMENTATION"])
 
     def test_root_commit_has_empty_baseline(self):
         result = self.audit("--commit", "HEAD")
@@ -290,18 +300,30 @@ class CLIContract(unittest.TestCase):
 
     def test_source_drift_replaces_visible_report_with_stale(self):
         self.audit()
-        self.put("provider.py", TARGET)
+        self.put("provider.py", BASE.replace("lower", "upper"))
         result = self.cli("report", "--run", self.run, code=2)
         self.assertEqual(result["status"], "STALE")
         self.assertEqual(load(self.run / "result.json")["verdict"], "STALE")
         self.assertIn("STALE", (self.run / "simplification-report.html").read_text())
 
-    def test_blob_corruption_is_detected(self):
+    def test_ignored_trees_and_other_branches_do_not_stale_a_run_but_a_checkout_commit_does(self):
+        self.put(".gitignore", "node_modules/\n")
+        self.commit("Ignore dependency tree")
+        self.put("node_modules/pkg/index.js", "old")
         self.audit()
-        manifest = load(self.run / "manifest.json")
-        blob = self.run / "blobs" / manifest["snapshots"]["head"]["files"]["provider.py"]["sha256"]
-        blob.write_text("tampered")
-        self.assertEqual(self.cli("report", "--run", self.run, code=2)["status"], "INVALID")
+        self.put("node_modules/pkg/index.js", "new")
+        self.g("branch", "unrelated")
+        self.g("update-ref", "refs/heads/unrelated", self.g("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Elsewhere"))
+        self.assertEqual(self.cli("report", "--run", self.run)["verdict"], "INCOMPLETE")
+        self.g("commit", "--allow-empty", "-m", "Move this checkout")
+        self.assertEqual(self.cli("report", "--run", self.run, code=2)["status"], "STALE")
+
+    def test_verify_rejects_a_baseline_whose_uncommitted_bytes_are_gone(self):
+        self.put("provider.py", BASE + "# uncommitted note\n")
+        self.prepared_plan()
+        self.put("provider.py", TARGET)
+        result = self.cli("verify", "--run", self.run, "--output", self.root / "verification", code=2)
+        self.assertEqual(result["status"], "INVALID")
 
     def test_incomplete_seal_is_invalid(self):
         self.audit()
@@ -345,6 +367,47 @@ class CLIContract(unittest.TestCase):
             self.assertTrue(all(x["source_sha256"] == expected for x in receipt["nodes"]))
         else:
             self.assertEqual(result["coverage_status"], "INCOMPLETE")
+
+    def test_codegraph_keeps_only_callers_and_callees_the_captured_bytes_confirm(self):
+        self.put(".gitignore", ".codegraph/\n")
+        self.commit("Ignore the local code graph")
+        indexed = shutil.which("codegraph") and subprocess.run(
+            ["codegraph", "init", "-y", str(self.repo)], capture_output=True, timeout=120,
+            env={**os.environ, "HOME": str(self.root), "DO_NOT_TRACK": "1"}).returncode == 0
+        self.audit()
+        result = self.cli("codegraph", "--run", self.run, "--symbol", "provider.py::resolve")
+        receipt = load(Path(result["artifact"]))
+        if not indexed or receipt["isolation"]["status"] != "PASS":
+            self.assertEqual(result["coverage_status"], "INCOMPLETE")
+            return
+        self.assertEqual(result["coverage_status"], "AVAILABLE")
+        sites = {(site["path"], site["line"]) for edge in receipt["edges"] for site in edge["sites"]}
+        self.assertTrue({("tests/test_provider.py", 6), ("provider.py", 16)}.issubset(sites))
+        self.put("tests/test_provider.py", "# moved\n# down\n" + CONTRACT)
+        moved = self.root / "moved"
+        self.cli("audit", "--repo", self.repo, "--scope", ".", "--output", moved)
+        result = self.cli("codegraph", "--run", moved, "--symbol", "provider.py::resolve")
+        self.assertEqual(result["coverage_status"], "INCOMPLETE")
+        receipt = load(Path(result["artifact"]))
+        self.assertEqual({site["path"] for edge in receipt["edges"] for site in edge["sites"]}, {"provider.py"})
+
+    def test_semgrep_records_local_rule_matches_and_refuses_remote_rules(self):
+        rules = self.root / "rules.yml"
+        rules.write_text("rules:\n- id: forwarding-function\n  languages: [python]\n  severity: INFO\n"
+                         "  message: Function only forwards its argument\n  pattern: |\n"
+                         "    def $F($X):\n        return $G($X)\n")
+        self.audit()
+        result = self.cli("semgrep", "--run", self.run, "--config", rules, "--path", "provider.py")
+        receipt = load(Path(result["artifact"]))
+        if receipt["isolation"]["status"] == "PASS" and receipt["receipt"]["status"] == "PASS":
+            self.assertEqual(result["coverage_status"], "AVAILABLE")
+            expected = hashlib.sha256((self.repo / "provider.py").read_bytes()).hexdigest()
+            self.assertEqual([(m["rule_id"], m["path"], m["start"], m["end"], m["source_sha256"]) for m in receipt["matches"]],
+                             [("forwarding-function", "provider.py", 15, 16, expected)])
+        else:
+            self.assertEqual(result["coverage_status"], "INCOMPLETE")
+        refused = self.cli("semgrep", "--run", self.run, "--config", "p/python", code=2)
+        self.assertEqual(refused["status"], "INVALID")
 
     def test_candidate_registration_and_plan_keep_unknown_estimates(self):
         self.audit()

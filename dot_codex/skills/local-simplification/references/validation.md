@@ -6,10 +6,10 @@ Version 1.0.1 is a skill with a standard-library Python CLI that runs locally. I
 
 | Capability | Current behavior |
 |---|---|
-| Local source snapshots | Exact Git object bytes, index bytes, or tracked/nonignored working files; content-addressed storage; source and shared Git-storage fingerprints |
+| Local source snapshots | Exact Git object bytes, index bytes, or tracked/nonignored working files; live checkout reads with Git object fallback; metadata fingerprints of nonignored source and the checkout's HEAD, index, and config; scoped measurement with declaration-only duplicate discovery beyond the scope |
 | Scope | Explicit paths, qualified Python symbol, exact endpoint range, commit with explicit merge parent, staged change, or working change |
 | Maintained-code accounting | Built-in Python AST/tokenizer and JSON adapters; component totals, token-difference credit, matching-line movement reconciliation, and unknown totals when needed |
-| Structural discovery | Built-in Python duplicate-declaration and returned-call hypotheses; optional executed ast-grep/Tree-sitter outlines for locally supported languages |
+| Structural discovery | Built-in Python duplicate-declaration and returned-call hypotheses; optional executed ast-grep/Tree-sitter outlines for locally supported languages; optional semgrep matches from local rules |
 | Other candidate categories | Explicit analyst registration using the supported taxonomy; no claim of automatic semantic detection |
 | Local history | Bounded rename-following Git log and optional literal pickaxe; no inferred historical rationale |
 | Precise code intelligence | Source-bound normalized graph import; no bundled raw SCIP/LSIF parser, indexer, or CodeQL database runner |
@@ -18,21 +18,21 @@ Version 1.0.1 is a skill with a standard-library Python CLI that runs locally. I
 | Finalization | Exact target review binding, preserved unknowns/conflicts, no override of failed/unavailable execution, measured removal credit only after completion |
 | Reports | JSON, Markdown, self-contained HTML, and SVG; stale reports retain verified historical context without current credit |
 
-Python 3.11 or newer and a local Git executable are required. Native check execution and the optional structural adapter require a working macOS `sandbox-exec`. The capability probe must prove outside writes and network operations are denied before either runs. The runner permits file reads needed by the local toolchain, so this containment does not provide filesystem-read confidentiality. An outer application sandbox may prevent applying Seatbelt; that environment returns `UNAVAILABLE`. The helper never falls back to unconfined checks.
+Python 3.11 or newer and a local Git executable are required. Native check execution and the optional ast-grep, codegraph, and semgrep adapters require a working macOS `sandbox-exec`. The capability probe must prove outside writes and network operations are denied before either runs. The runner permits file reads needed by the local toolchain, so this containment does not provide filesystem-read confidentiality. An outer application sandbox may prevent applying Seatbelt; that environment returns `UNAVAILABLE`. The helper never falls back to unconfined checks.
 
 The runtime does not install packages, contact providers, or invoke a model. The reviewing agent may use hosted models and configured context, documentation, and research services under the user's authorization and host instructions. The native check runner's filesystem and network containment applies to executed checks, not to the reviewing agent's tools.
 
 ## Behavioral verification
 
-The public CLI suite contains **36 end-to-end tests**. The completed native run passed all 36 in 31.740 seconds on the current macOS host, using Python 3.12.14 and Git 2.54.0. Earlier runs also exercised the explicit unavailable-isolation path under the outer Codex sandbox. Tests use temporary real Git repositories and observe command results, source bytes, persisted artifacts, public behavior, and documented errors. They do not import or assert production private helpers.
+The public CLI suite contains **40 end-to-end tests**. The most recent complete native run covered 37 of them on an earlier revision of this package and passed in 65.501 seconds on the current macOS host, using Python 3.14.6 and Git 2.54.0. On the current revision, the scoped-audit, source-drift, codegraph, and semgrep tests passed natively on the same host with codegraph 1.6.5 and semgrep 1.187.0. Earlier runs also exercised the explicit unavailable-isolation path under the outer Codex sandbox. Tests use temporary real Git repositories and observe command results, source bytes, persisted artifacts, public behavior, and documented errors. They do not import or assert production private helpers.
 
 | Contract family | Exercised observable behavior |
 |---|---|
 | Capture and scope | Source/Git byte preservation; archive attribute fidelity; root commit; staged versus working bytes; qualified and ambiguous symbols; new output requirement |
 | Accounting | Comments and docstrings; exact moves; scope escape; generated paths; Python/JSON formatting mixed with real changes; unsupported formats; computed totals; finite JSON inputs; explicit ratio exception |
-| Evidence and planning | Exact source coordinates; missing evidence; self-dependency; normalized graph identities/endpoints; unknown estimates; incomplete seals and corrupted blobs |
+| Evidence and planning | Exact source coordinates; missing evidence; self-dependency; normalized graph identities/endpoints; unknown estimates; incomplete seals and baselines whose bytes are gone |
 | Behavioral preservation | Public return values and documented errors; same baseline/target checks; failed behavior cannot be overridden by review; named obsolete owner must disappear |
-| Component and external seams | Shared harness; provider output persisted and read through a filesystem contract; native runner write/network confinement; ast-grep declaration/source binding |
+| Component and external seams | Shared harness; provider output persisted and read through a filesystem contract; native runner write/network confinement; ast-grep declaration/source binding; codegraph caller/callee binding including an out-of-date index; semgrep local-rule matches and refused remote rules |
 | Completion and recovery | Review identity rejection; checks alone remain incomplete; missing integration evidence; successful review; invalid finalization; current-credit clearing; stale historical results; timeout failure |
 | Presentation | Derived reports rebuilt from evidence; untrusted labels escaped as text; parsed SVG showing declared before/after values |
 
@@ -52,9 +52,9 @@ The suite adapts to unavailable native containment and validates its explicit in
 
 ## Limits and uncovered behavior
 
-Other maintained language formats remain unknown for code-mass credit. ast-grep outlines extend structural evidence, not measured SLOC or resolved-consumer proof. scc/Tokei execution, raw SCIP/LSIF decoding, CodeQL queries, automated churn/blame ranking, arbitrary-language semantic duplicate detection, and cross-run trend aggregation are not implemented in this version. These integrations require adapter-specific source and behavior contracts before they can contribute verified credit.
+Other maintained language formats remain unknown for code-mass credit. ast-grep outlines and semgrep matches extend structural evidence, not measured SLOC or resolved-consumer proof. codegraph edges are resolved by its index and bound to captured bytes, but they do not establish the absence of other consumers. scc/Tokei execution, raw SCIP/LSIF decoding, CodeQL queries, automated churn/blame ranking, arbitrary-language semantic duplicate detection, and cross-run trend aggregation are not implemented in this version. These integrations require adapter-specific source and behavior contracts before they can contribute verified credit.
 
-The suite does not establish production-scale performance, arbitrary language/parser versions, Windows/Linux containment, real external-consumer completeness, reflection/plugin closure, distributed failures, or concurrent adversarial artifact rewriting. Merge-parent resolution, linked-worktree metadata traversal, submodule/LFS gaps, and unusual symlink layouts have implementation support but are not exhaustively exercised by the public test matrix. Full-tree fingerprints and source capture may be expensive for large repositories. Missing local objects or required dependencies remain explicit gaps; they are never fetched.
+The suite does not establish production-scale performance, arbitrary language/parser versions, Windows/Linux containment, real external-consumer completeness, reflection/plugin closure, distributed failures, or concurrent adversarial artifact rewriting. Merge-parent resolution, linked-worktree metadata traversal, submodule/LFS gaps, and unusual symlink layouts have implementation support but are not exhaustively exercised by the public test matrix. Commands read source from the live checkout or local Git objects, so each run reads the selected tree without copying it. Missing local objects or required dependencies remain explicit gaps; they are never fetched.
 
 Local seals detect inconsistency and ordinary corruption. They are not signatures, independent attestations, or a defense against coordinated rewriting of artifacts and hashes. A reviewer declaration remains a declaration. A passing local contract does not establish CI, merge, deployment, live access, or production behavior.
 

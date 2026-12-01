@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import tokenize
 
-from .storage import Invalid, content, digest, encoded, relative
+from .storage import Invalid, contents, digest, encoded, relative
 
 
 DIMENSIONS = ("authoritative_owners", "state_representations", "runtime_paths",
@@ -69,6 +69,27 @@ def policy_from(value=None):
     return result
 
 
+def declaration(node, prefix):
+    # Function syntax feeds duplicate discovery; a class dump would repeat every method it contains.
+    return {"name": prefix + node.name, "short_name": node.name, "kind": type(node).__name__,
+            "start": min([node.lineno, *[x.lineno for x in node.decorator_list]]), "end": node.end_lineno,
+            "ast": None if isinstance(node, ast.ClassDef) else ast.dump(node, include_attributes=False)}
+
+
+def python_declarations(data):
+    symbols = []
+    def visit(node, prefix=""):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            symbols.append(declaration(node, prefix))
+            prefix = symbols[-1]["name"] + "."
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.stmt, ast.excepthandler, ast.match_case)):
+                visit(child, prefix)
+    visit(ast.parse(data))
+    return {"adapter": "python-ast-declarations-v1", "status": "NOT_MEASURED", "msloc": None,
+            "symbols": symbols, "references": [], "reason": "Outside the selected scope; declarations only"}
+
+
 def python_adapter(data):
     module = ast.parse(data)
     tokens = list(tokenize.tokenize(io.BytesIO(data).readline))
@@ -96,11 +117,8 @@ def python_adapter(data):
     symbols, references = [], []
     def visit(node, prefix="", owner=None):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            qualified = prefix + node.name
-            symbols.append({"name": qualified, "short_name": node.name, "kind": type(node).__name__,
-                            "start": min([node.lineno, *[x.lineno for x in node.decorator_list]]),
-                            "end": node.end_lineno, "ast": ast.dump(node, include_attributes=False)})
-            prefix, owner = qualified + ".", qualified
+            symbols.append(declaration(node, prefix))
+            prefix, owner = symbols[-1]["name"] + ".", symbols[-1]["name"]
         if isinstance(node, ast.Call):
             references.append({"name": ast.unparse(node.func), "line": node.lineno,
                                "owner": owner, "kind": "CALL_SYNTAX", "confidence": "structural"})
@@ -126,8 +144,11 @@ def inspect_file(data, path):
             text = data.decode("utf-8")
             lines = text.splitlines()
             selected = [i + 1 for i, line in enumerate(lines) if line.strip()]
-            units = [{"value": match.group(), "lines": [text.count("\n", 0, match.start()) + 1]}
-                     for match in re.finditer(r'"(?:[^"\\]|\\.)*"|[^\s"{}\[\],:]+|[{}\[\],:]', text)]
+            units, line, position = [], 1, 0
+            for match in re.finditer(r'"(?:[^"\\]|\\.)*"|[^\s"{}\[\],:]+|[{}\[\],:]', text):
+                line += text.count("\n", position, match.start())
+                position = match.start()
+                units.append({"value": match.group(), "lines": [line]})
             return {"adapter": "json-v1", "status": "MEASURED", "msloc": len(selected),
                      "lines": selected, "signatures": {str(i): lines[i - 1].strip() for i in selected},
                     "units": units,
@@ -140,16 +161,31 @@ def inspect_file(data, path):
             "signatures": {}, "structure": None, "symbols": [], "references": [], "reason": reason}
 
 
-def inventory(run, snapshot, policy):
+def inventory(snapshot, policy, selected):
+    """Measure selected files fully; read other Python files for declarations only and leave the rest unread."""
+    selected = set(selected)
+    maintained = {path for path, item in snapshot["files"].items()
+                  if category(path, policy) not in ("excluded", "documentation_or_asset")
+                  and item["mode"] not in ("120000", "160000")}
+    data = contents(snapshot, sorted(path for path in maintained if path in selected or path.endswith((".py", ".pyi"))))
     result = {}
     for path, item in snapshot["files"].items():
         group = category(path, policy)
-        if group in ("excluded", "documentation_or_asset") or item["mode"] in ("120000", "160000"):
+        if path not in maintained:
             result[path] = {"category": group, "status": "EXCLUDED" if item["mode"] not in ("120000", "160000") else "UNKNOWN",
                             "msloc": None, "symbols": [], "references": [], "signatures": {},
                             "structure": None, "reason": "Non-maintained path, symlink, or nested repository"}
+        elif path in selected:
+            result[path] = {"category": group, **inspect_file(data[path], path)}
+        elif path in data:
+            try:
+                result[path] = {"category": group, **python_declarations(data[path])}
+            except (SyntaxError, ValueError, UnicodeError) as exc:
+                result[path] = {"category": group, "adapter": None, "status": "UNKNOWN", "msloc": None,
+                                "symbols": [], "references": [], "reason": str(exc)}
         else:
-            result[path] = {"category": group, **inspect_file(content(run, snapshot, path), path)}
+            result[path] = {"category": group, "adapter": None, "status": "NOT_INSPECTED", "msloc": None,
+                            "symbols": [], "references": [], "reason": "Outside the selected scope"}
         for symbol in result[path]["symbols"]:
             symbol["id"] = path + "::" + symbol["name"]
             symbol["path"] = path

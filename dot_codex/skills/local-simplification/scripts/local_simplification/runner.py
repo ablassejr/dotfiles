@@ -9,23 +9,24 @@ import sys
 import tempfile
 import time
 
-from .storage import Invalid, content, digest, encoded, relative
+from .storage import Invalid, contents, digest, encoded, relative
 
 
-def materialize(run, snapshot, dest):
+def materialize(snapshot, dest):
     if snapshot["gaps"]:
         raise Invalid("Snapshot has unavailable nested or LFS content")
+    data = contents(snapshot, list(snapshot["files"]))
     for name, entry in snapshot["files"].items():
         path = dest / relative(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         if entry["mode"] == "120000":
-            target = os.fsdecode(content(run, snapshot, name))
+            target = os.fsdecode(data[name])
             resolved = (path.parent / target).resolve()
             if Path(target).is_absolute() or not resolved.is_relative_to(dest):
                 raise Invalid(f"Snapshot symlink escapes the disposable tree: {name}")
             os.symlink(target, path)
         elif entry["mode"] in ("100644", "100755"):
-            path.write_bytes(content(run, snapshot, name))
+            path.write_bytes(data[name])
             path.chmod(0o755 if entry["mode"] == "100755" else 0o644)
         else:
             raise Invalid(f"Unsupported snapshot entry: {name}")
@@ -45,7 +46,7 @@ def sandbox_profile(work):
 '''
 
 
-def execute(argv, cwd, work, timeout):
+def execute(argv, cwd, work, timeout, extra_env=None, stdout=None):
     executable = Path("/usr/bin/sandbox-exec")
     if sys.platform != "darwin" or not executable.is_file():
         return {"status": "UNAVAILABLE", "reason": "A supported macOS sandbox-exec host is unavailable", "exit_code": None}, b""
@@ -58,14 +59,15 @@ def execute(argv, cwd, work, timeout):
     env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "TMPDIR": str(tmp),
            "XDG_CACHE_HOME": str(home / ".cache"), "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-           "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1"}
+           "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", **(extra_env or {})}
     command = [str(executable), "-f", str(profile), *argv]
     start = time.monotonic()
     log = work / "command.log"
-    with log.open("wb") as stream:
+    with log.open("wb") as stream, (stdout or Path(os.devnull)).open("wb") as answer:
         try:
             process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                       stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+                                       stdout=answer if stdout else stream, stderr=subprocess.STDOUT if not stdout else stream,
+                                       start_new_session=True)
             try:
                 code = process.wait(timeout=timeout)
                 status = "PASS" if code == 0 else "FAIL"
@@ -135,7 +137,7 @@ def run_checks(run, snapshots, checks, harness=None):
                 source = work / "source"
                 source.mkdir()
                 try:
-                    materialize(run, snapshots[side], source)
+                    materialize(snapshots[side], source)
                     if harness:
                         harness_dir = work / "harness"
                         harness_dir.mkdir()
